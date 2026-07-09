@@ -179,3 +179,46 @@ def main(args=None):
 
 if __name__ == '__main__':
     main()
+    def compressed_image_callback(self, msg):
+        """Decode incoming compressed JPEG/PNG streams into standard BGR format."""
+        try:
+            # Convert raw compressed bytes to a uint8 NumPy array
+            np_arr = np.frombuffer(msg.data, np.uint8)
+            # Decode image into matrix form (BGR)
+            self.current_image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+            
+            # Per instructions, only process and publish when we have actively reached the marker
+            if self.state == "VISITING" and self.current_target_id is not None:
+                self.process_and_publish_image()
+                
+        except Exception as e:
+            self.get_logger().error(f"Failed to decode compressed image: {e}")
+
+    def process_and_publish_image(self):
+        """Draws a target indicator circle around the active marker ID and publishes it."""
+        if self.current_image is None: 
+            return
+
+        # Create a copy so we don't overwrite our raw sensor frame cache
+        draw_img = self.current_image.copy()
+        
+        # Modern OpenCV 4.x marker tracking execution
+        corners, ids, _ = self.detector.detectMarkers(draw_img)
+
+        if ids is not None:
+            for i, mk_id in enumerate(ids):
+                # Ensure we only highlight the specific marker we are targeting in this state
+                if mk_id[0] == self.current_target_id:
+                    c = corners[i][0]
+                    # Compute the center point (centroid) of the 4 marker corners
+                    cx = int((c[0][0] + c[2][0]) / 2)
+                    cy = int((c[0][1] + c[2][1]) / 2)
+                    
+                    # Core Requirement: Draw a circle around the found marker [cite: 14, 22]
+                    cv2.circle(draw_img, (cx, cy), 75, (0, 255, 0), 4)
+                    cv2.putText(draw_img, f"TARGET MATCHED: {self.current_target_id}", (cx - 90, cy - 90),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+     
+        # Convert the modified BGR image back to a standard ROS 2 Image message and publish [cite: 14]
+        out_msg = self.bridge.cv2_to_imgmsg(draw_img, encoding='bgr8')
+        self.img_pub.publish(out_msg)
