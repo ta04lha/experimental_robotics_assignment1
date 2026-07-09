@@ -16,17 +16,21 @@
   gz_type_name: "gz.msgs.Twist"
   direction: ROS_TO_GZ  
 
-  # gz topic published by Sensors plugin 
-- ros_topic_name: "camera/camera_info"
+- ros_topic_name: "/camera/camera_info"
   gz_topic_name: "camera/camera_info"
   ros_type_name: "sensor_msgs/msg/CameraInfo"
   gz_type_name: "gz.msgs.CameraInfo"
   direction: GZ_TO_ROS
-  #lazy: true # Determines whether connections are created immediately at startup (when false) or only when data is actually requested by a subscriber (when true), helping to conserve system resources at the cost of potential initial delays in data flow.
 
-- ros_topic_name: "camera/image_raw"
+- ros_topic_name: "/camera/image_raw"
   gz_topic_name: "camera/image"
   ros_type_name: "sensor_msgs/msg/Image"
   gz_type_name: "gz.msgs.Image" 
   direction: GZ_TO_ROS
-  #lazy: true
+
+# Mandatory for assignment compliance: Bridge compressed stream directly from Gazebo to ROS 2
+- ros_topic_name: "/camera/image_raw/compressed"
+  gz_topic_name: "camera/image/compressed"
+  ros_type_name: "sensor_msgs/msg/CompressedImage"
+  gz_type_name: "gz.msgs.Image"
+  direction: GZ_TO_ROS
