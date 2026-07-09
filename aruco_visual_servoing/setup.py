@@ -6,7 +6,7 @@ package_name = 'aruco_visual_servoing'
 
 setup(
     name=package_name,
-    version='0.0.0',
+    version='1.0.0',
     packages=[package_name],
     data_files=[
         ('share/ament_index/resource_index/packages',
@@ -20,9 +20,9 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    maintainer='Mohamed Eyad',
-    maintainer_email='mooeyad@gmail.com',
-    description='Autonomous visual servoing with ArUco detection, Gazebo assets, and ROS 2 launch files.',
+    maintainer='Talha',
+    maintainer_email='s4969341@studenti.unige.com',
+    description='Autonomous sequential visual servoing with modern ArUco tracking for ROS 2 Jazzy.',
     license='Apache-2.0',
     extras_require={
         'test': [
@@ -31,9 +31,9 @@ setup(
     },
     entry_points={
         'console_scripts': [
-            'aruco_visual_servoing_node = aruco_visual_servoing.visual_servoing_node:main',
-            'aruco_detector_node = aruco_visual_servoing.aruco_detector_node:main',
-            'aruco_visual_servoing_node_no_forward = aruco_visual_servoing.visual_servoing_node_no_forward:main',
+            'visual_servoing_node = aruco_visual_servoing.visual_servoing_node:main',
+            'aruco_detector = aruco_visual_servoing.aruco_detector_node:main',
+            'aruco_generator = aruco_visual_servoing.aruco_generate_markers:main',
         ],
     },
 )

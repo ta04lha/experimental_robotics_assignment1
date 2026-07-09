@@ -14,24 +14,23 @@ class ArucoNode(Node):
     def __init__(self):
         super().__init__('aruco_node')
 
-        # --- Parameters (Matching your YAML) ---
+        # --- Parameters ---
         self.declare_parameter("marker_size", 0.4, 
                                ParameterDescriptor(type=ParameterType.PARAMETER_DOUBLE))
-        self.declare_parameter("aruco_dictionary_id", "DICT_ARUCO_ORIGINAL", 
+        self.declare_parameter("aruco_dictionary_id", "DICT_4X4_50", 
                                ParameterDescriptor(type=ParameterType.PARAMETER_STRING))
         self.declare_parameter("image_topic", "/camera/image_raw", 
                                ParameterDescriptor(type=ParameterType.PARAMETER_STRING))
         self.declare_parameter("camera_info_topic", "/camera/camera_info", 
                                ParameterDescriptor(type=ParameterType.PARAMETER_STRING))
 
-        # Fetch values
+        # Fetch parameter values
         self.marker_size = self.get_parameter("marker_size").value
         dictionary_id_name = self.get_parameter("aruco_dictionary_id").value
         image_topic = self.get_parameter("image_topic").value
         info_topic = self.get_parameter("camera_info_topic").value
 
-        # --- Setup Aruco Dictionary ---
-        # Map string names to OpenCV constants
+        # --- Setup Modern Aruco Dictionary (OpenCV 4.x) ---
         self.aruco_dict_map = {
             "DICT_4X4_50": cv2.aruco.DICT_4X4_50,
             "DICT_4X4_100": cv2.aruco.DICT_4X4_100,
@@ -53,13 +52,24 @@ class ArucoNode(Node):
         }
 
         if dictionary_id_name not in self.aruco_dict_map:
-            self.get_logger().error(f"Unknown dictionary: {dictionary_id_name}. Defaulting to 5X5_250")
-            dictionary_id = cv2.aruco.DICT_ARUCO_ORIGINAL
+            self.get_logger().error(f"Unknown dictionary: {dictionary_id_name}. Defaulting to DICT_4X4_50")
+            dictionary_id = cv2.aruco.DICT_4X4_50
         else:
             dictionary_id = self.aruco_dict_map[dictionary_id_name]
 
-        self.aruco_dictionary = cv2.aruco.Dictionary_get(dictionary_id)
-        self.aruco_parameters = cv2.aruco.DetectorParameters_create()
+        # Modern ROS 2 Jazzy OpenCV Object Objectification
+        self.aruco_dictionary = cv2.aruco.getPredefinedDictionary(dictionary_id)
+        self.aruco_parameters = cv2.aruco.DetectorParameters()
+        self.detector = cv2.aruco.ArucoDetector(self.aruco_dictionary, self.aruco_parameters)
+
+        # Define 3D coordinates of marker corners in its own local frame for solvePnP
+        half_size = self.marker_size / 2.0
+        self.obj_points = np.array([
+            [-half_size,  half_size, 0.0],
+            [ half_size,  half_size, 0.0],
+            [ half_size, -half_size, 0.0],
+            [-half_size, -half_size, 0.0]
+        ], dtype=np.float32)
 
         # --- Variables ---
         self.camera_matrix = None
@@ -68,82 +78,68 @@ class ArucoNode(Node):
 
         # --- Subscribers & Publishers ---
         self.info_sub = self.create_subscription(CameraInfo, info_topic, self.info_callback, 10)
-        
-        # Use sensor data QoS for image to handle high bandwidth/wifi drops better
         self.img_sub = self.create_subscription(Image, image_topic, self.image_callback, qos_profile_sensor_data)
-
-        # The topic your Chaser is listening to
         self.marker_pub = self.create_publisher(ArucoMarkers, '/aruco_markers', 10)
         
-        self.get_logger().info(f"Aruco Detector started. Looking for {dictionary_id_name}...")
+        self.get_logger().info(f"Aruco Detector started. Tracking dictionary: {dictionary_id_name}")
 
     def info_callback(self, msg):
-        """ Get camera intrinsics. Only needed once. """
+        """Cache the camera intrinsic parameters."""
         if self.camera_matrix is None:
             self.camera_matrix = np.array(msg.k).reshape((3, 3))
             self.dist_coeffs = np.array(msg.d)
-            self.get_logger().info("Camera info received.")
-            # We don't destroy subscription in case camera params change, 
-            # but usually you could self.destroy_subscription(self.info_sub) here.
+            self.get_logger().info("Camera intrinsic parameters successfully locked.")
 
     def image_callback(self, msg):
-        # We cannot estimate pose without camera info
+        """Process frame and calculate 3D translation vector transforms using solvePnP."""
         if self.camera_matrix is None:
             return
 
         try:
             cv_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-            
-            # Detect
-            corners, marker_ids, rejected = cv2.aruco.detectMarkers(
-                cv_image, self.aruco_dictionary, parameters=self.aruco_parameters
-            )
+            corners, marker_ids, _ = self.detector.detectMarkers(cv_image)
 
             if marker_ids is not None:
-                # Estimate Pose
-                # rvecs: rotation vectors, tvecs: translation vectors
-                rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(
-                    corners, self.marker_size, self.camera_matrix, self.dist_coeffs
-                )
-
-                # Prepare Message
                 markers_msg = ArucoMarkers()
                 markers_msg.header.stamp = msg.header.stamp
-                markers_msg.header.frame_id = msg.header.frame_id # Important: Output is in Camera Optical Frame
+                markers_msg.header.frame_id = msg.header.frame_id
 
                 for i in range(len(marker_ids)):
-                    pose = Pose()
-                    
-                    # Position (tvec is [x, y, z])
-                    pose.position.x = tvecs[i][0][0]
-                    pose.position.y = tvecs[i][0][1]
-                    pose.position.z = tvecs[i][0][2]
+                    # Modern replacement for the removed estimatePoseSingleMarkers method
+                    success, rvec, tvec = cv2.solvePnP(
+                        self.obj_points, 
+                        corners[i][0], 
+                        self.camera_matrix, 
+                        self.dist_coeffs, 
+                        flags=cv2.SOLVEPNP_ITERATIVE
+                    )
 
-                    # Orientation (Convert Rodrigues vector to Quaternion)
-                    # rvec is 1x1x3
-                    rot_matrix, _ = cv2.Rodrigues(rvecs[i])
-                    
-                    # Manual rotation matrix to quaternion conversion
-                    # (Standard method to avoid heavy external dependencies like scipy for just this)
-                    q = self.rotation_matrix_to_quaternion(rot_matrix)
-                    
-                    pose.orientation.x = q[0]
-                    pose.orientation.y = q[1]
-                    pose.orientation.z = q[2]
-                    pose.orientation.w = q[3]
+                    if success:
+                        pose = Pose()
+                        # Extract 3D relative positioning metrics
+                        pose.position.x = float(tvec[0][0])
+                        pose.position.y = float(tvec[1][0])
+                        pose.position.z = float(tvec[2][0])
 
-                    markers_msg.poses.append(pose)
-                    markers_msg.marker_ids.append(marker_ids[i][0])
+                        # Compute quaternions out of rotation matrix
+                        rot_matrix, _ = cv2.Rodrigues(rvec)
+                        q = self.rotation_matrix_to_quaternion(rot_matrix)
+                        
+                        pose.orientation.x = q[0]
+                        pose.orientation.y = q[1]
+                        pose.orientation.z = q[2]
+                        pose.orientation.w = q[3]
+
+                        markers_msg.poses.append(pose)
+                        markers_msg.marker_ids.append(int(marker_ids[i][0]))
 
                 self.marker_pub.publish(markers_msg)
 
         except Exception as e:
-            self.get_logger().error(f"Error processing image: {str(e)}")
+            self.get_logger().error(f"Error tracking markers inside image stream: {str(e)}")
 
     def rotation_matrix_to_quaternion(self, R):
-        """
-        Calculates quaternion (x, y, z, w) from 3x3 rotation matrix R.
-        """
+        """Calculates quaternion (x, y, z, w) from 3x3 rotation matrix R."""
         trace = np.trace(R)
         if trace > 0:
             s = 0.5 / np.sqrt(trace + 1.0)

@@ -6,58 +6,72 @@ import cv2
 import numpy as np
 
 from geometry_msgs.msg import Twist
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CompressedImage, Image
 from aruco_interfaces.msg import ArucoMarkers
 
 class SequentialArucoChaser(Node):
     def __init__(self):
         super().__init__('sequential_aruco_chaser')
 
-        # --- Configuration ---
+        # --- 1. Configuration ---
         self.total_markers_expected = 5
         self.rotation_speed = 0.4
         self.center_kp = 0.4        # Proportional gain for centering (turn left/right)
         self.distance_kp = 0.25     # Proportional gain for approach (forward/back)
         self.target_dist = 1.0      # Stop 1.0 meter away from marker
-        self.visit_duration = 1.0   # How long to stay at a marker before moving to next
+        self.visit_duration = 2.0   # How long to stay at a marker before moving to next
 
-        # --- State Variables ---
+        # --- 2. State Variables ---
         self.found_ids = set()      # Stores all unique IDs seen during search
         self.target_list = []       # Will hold the sorted list of IDs to visit
         self.current_target_idx = 0 # Index of the marker we are currently chasing
         self.current_target_id = None
         
-        # States: SEARCHING -> ALIGNING -> VISITING -> (Loop) -> COMPLETED
+        # States: SEARCHING -> ALIGNING -> VISITING -> COMPLETED
         self.state = "SEARCHING" 
-        self.visit_start_time = None # Timer for the pause
+        self.visit_start_time = None 
         self.current_image = None
 
-        # --- ROS Interface ---
+        # --- 3. Modern OpenCV 4.x ArUco Initialization (Jazzy Compatible) ---
+        self.aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        self.aruco_params = cv2.aruco.DetectorParameters()
+        self.detector = cv2.aruco.ArucoDetector(self.aruco_dict, self.aruco_params)
+
+        # --- 4. ROS Interfaces ---
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.img_pub = self.create_publisher(Image, '/aruco_target_circled', 10)
 
         self.create_subscription(ArucoMarkers, '/aruco_markers', self.aruco_callback, 10)
-        self.create_subscription(Image, '/camera/image_raw', self.image_callback, qos_profile_sensor_data)
+        
+        # Mandatory assignment requirement: subscription to compressed stream
+        self.create_subscription(
+            CompressedImage, 
+            '/camera/image_raw/compressed', 
+            self.compressed_image_callback, 
+            qos_profile_sensor_data
+        )
 
         self.bridge = CvBridge()
         self.get_logger().info("Sequential Chaser Started. Rotating to build map...")
 
-    def image_callback(self, msg):
-        """Cache image and draw circle only when we are in VISITING state."""
+    def compressed_image_callback(self, msg):
+        """Decode incoming compressed JPEG streams safely into standard matrix formats."""
         try:
-            self.current_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+            np_arr = np.frombuffer(msg.data, np.uint8)
+            self.current_image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
             
-            # We only publish the circled image when we have successfully reached the marker
+            # Process and publish the visual circle overlay frame during the VISITING dwell time
             if self.state == "VISITING" and self.current_target_id is not None:
                 self.process_and_publish_image()
                 
         except Exception as e:
-            self.get_logger().error(f"Image error: {e}")
+            self.get_logger().error(f"Compressed image decompression error: {e}")
 
     def aruco_callback(self, msg):
+        """State machine behavior engine execution driven by tracked telemetry entries."""
         twist = Twist()
 
-        # Update our database of known markers
+        # Update tracking database logs
         for mid in msg.marker_ids:
             self.found_ids.add(mid)
 
@@ -66,7 +80,6 @@ class SequentialArucoChaser(Node):
         # 1. SEARCHING: Spin until we know about all 5 markers
         if self.state == "SEARCHING":
             if len(self.found_ids) >= self.total_markers_expected:
-                # Search complete. Sort IDs and pick the first one.
                 self.target_list = sorted(list(self.found_ids))
                 self.current_target_idx = 0
                 self.current_target_id = self.target_list[0]
@@ -76,55 +89,43 @@ class SequentialArucoChaser(Node):
                 self.state = "ALIGNING"
                 twist.angular.z = 0.0
             else:
-                self.get_logger().info(f"Scanning... Found {len(self.found_ids)}/{self.total_markers_expected}", throttle_duration_sec=1)
+                self.get_logger().info(f"Scanning... Found {len(self.found_ids)}/{self.total_markers_expected}", throttle_duration_sec=2)
                 twist.angular.z = self.rotation_speed
 
-        # 2. ALIGNING: Find specific target, center it, and approach it
+        # 2. ALIGNING: Close loop visual servoing to center specific target and approach
         elif self.state == "ALIGNING":
             if self.current_target_id in msg.marker_ids:
-                # Target is in view
                 idx = msg.marker_ids.index(self.current_target_id)
                 pose = msg.poses[idx]
-
-                # Control Logic
-                # 
-                # X error = Horizontal offset
-                # Z error = Distance from camera
                 
                 err_x = pose.position.x
                 dist = pose.position.z
 
-                # Rotate to center x
+                # Visual servoing centering controller loop
                 twist.angular.z = -1.0 * err_x * self.center_kp
 
-                # Move forward until distance is 1.0m
+                # Translation forward control loop
                 if dist > self.target_dist:
                     twist.linear.x = (dist - self.target_dist) * self.distance_kp
                 else:
-                    # We are close enough. Check if we are centered enough.
-                    if abs(err_x) < 0.05:
+                    if abs(err_x) < 0.04:
                         self.get_logger().info(f"Reached Marker {self.current_target_id}. Pausing.")
                         self.state = "VISITING"
                         self.visit_start_time = self.get_clock().now()
                         twist.linear.x = 0.0
                         twist.angular.z = 0.0
-
             else:
-                # Target not in view? Rotate to find it.
-                # (This handles the case where Marker 2 is behind Marker 1)
+                # Target hidden or out of sight? Keep turning to hunt it down
                 twist.angular.z = self.rotation_speed
 
-        # 3. VISITING: Stay still, publish circled image, wait, then pick next target
+        # 3. VISITING: Stay stationary, continuous frame circle highlighting, then index advancement
         elif self.state == "VISITING":
             twist.linear.x = 0.0
             twist.angular.z = 0.0
             
-            # Check how long we've been here
-            now = self.get_clock().now()
-            elapsed = (now - self.visit_start_time).nanoseconds / 1e9
+            elapsed = (self.get_clock().now() - self.visit_start_time).nanoseconds / 1e9
 
             if elapsed > self.visit_duration:
-                # Time's up, select next marker
                 self.current_target_idx += 1
                 
                 if self.current_target_idx < len(self.target_list):
@@ -132,10 +133,10 @@ class SequentialArucoChaser(Node):
                     self.get_logger().info(f"Moving to next target: ID {self.current_target_id}")
                     self.state = "ALIGNING"
                 else:
-                    self.get_logger().info("All markers visited! Sequence complete.")
+                    self.get_logger().info("All markers visited successfully! Sequence complete.")
                     self.state = "COMPLETED"
 
-        # 4. COMPLETED: Do nothing
+        # 4. COMPLETED: Safe idle
         elif self.state == "COMPLETED":
             twist.linear.x = 0.0
             twist.angular.z = 0.0
@@ -143,29 +144,25 @@ class SequentialArucoChaser(Node):
         self.cmd_pub.publish(twist)
 
     def process_and_publish_image(self):
-        """Draws a circle around the CURRENT target ID."""
-        if self.current_image is None: return
+        """Draws a target tracker green indicator circle around the active marker center."""
+        if self.current_image is None: 
+            return
 
         draw_img = self.current_image.copy()
-        
-        # Detect again purely for 2D drawing coordinates
-        aruco_dict = cv2.aruco.Dictionary_get(cv2.aruco.DICT_ARUCO_ORIGINAL)
-        params = cv2.aruco.DetectorParameters_create()
-        corners, ids, _ = cv2.aruco.detectMarkers(draw_img, aruco_dict, parameters=params)
+        corners, ids, _ = self.detector.detectMarkers(draw_img)
 
         if ids is not None:
             for i, mk_id in enumerate(ids):
-                # Only draw the circle for the target we are currently visiting
                 if mk_id[0] == self.current_target_id:
                     c = corners[i][0]
-                    # Calculate centroid
+                    # Compute center point coordinates (centroid)
                     cx = int((c[0][0] + c[2][0]) / 2)
                     cy = int((c[0][1] + c[2][1]) / 2)
                     
-                    # Draw Green Circle and Text
-                    cv2.circle(draw_img, (cx, cy), 80, (0, 255, 0), 3)
-                    cv2.putText(draw_img, f"ID: {self.current_target_id}", (cx - 20, cy - 60),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
+                    # Overlay target tracking metrics on out stream
+                    cv2.circle(draw_img, (cx, cy), 75, (0, 255, 0), 4)
+                    cv2.putText(draw_img, f"TARGET MATCHED: {self.current_target_id}", (cx - 90, cy - 90),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
      
         out_msg = self.bridge.cv2_to_imgmsg(draw_img, encoding='bgr8')
         self.img_pub.publish(out_msg)
@@ -179,46 +176,3 @@ def main(args=None):
 
 if __name__ == '__main__':
     main()
-    def compressed_image_callback(self, msg):
-        """Decode incoming compressed JPEG/PNG streams into standard BGR format."""
-        try:
-            # Convert raw compressed bytes to a uint8 NumPy array
-            np_arr = np.frombuffer(msg.data, np.uint8)
-            # Decode image into matrix form (BGR)
-            self.current_image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-            
-            # Per instructions, only process and publish when we have actively reached the marker
-            if self.state == "VISITING" and self.current_target_id is not None:
-                self.process_and_publish_image()
-                
-        except Exception as e:
-            self.get_logger().error(f"Failed to decode compressed image: {e}")
-
-    def process_and_publish_image(self):
-        """Draws a target indicator circle around the active marker ID and publishes it."""
-        if self.current_image is None: 
-            return
-
-        # Create a copy so we don't overwrite our raw sensor frame cache
-        draw_img = self.current_image.copy()
-        
-        # Modern OpenCV 4.x marker tracking execution
-        corners, ids, _ = self.detector.detectMarkers(draw_img)
-
-        if ids is not None:
-            for i, mk_id in enumerate(ids):
-                # Ensure we only highlight the specific marker we are targeting in this state
-                if mk_id[0] == self.current_target_id:
-                    c = corners[i][0]
-                    # Compute the center point (centroid) of the 4 marker corners
-                    cx = int((c[0][0] + c[2][0]) / 2)
-                    cy = int((c[0][1] + c[2][1]) / 2)
-                    
-                    # Core Requirement: Draw a circle around the found marker [cite: 14, 22]
-                    cv2.circle(draw_img, (cx, cy), 75, (0, 255, 0), 4)
-                    cv2.putText(draw_img, f"TARGET MATCHED: {self.current_target_id}", (cx - 90, cy - 90),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-     
-        # Convert the modified BGR image back to a standard ROS 2 Image message and publish [cite: 14]
-        out_msg = self.bridge.cv2_to_imgmsg(draw_img, encoding='bgr8')
-        self.img_pub.publish(out_msg)

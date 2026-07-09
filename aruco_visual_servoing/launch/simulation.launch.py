@@ -25,7 +25,7 @@ def generate_launch_description():
         package='robot_state_publisher',
         executable='robot_state_publisher',
         output='screen',
-        parameters=[robot_description, {'use_sim_time': True}] # Pass the robot description to the node
+        parameters=[robot_description, {'use_sim_time': True}]
     )
 
     # Include the Gazebo simulation launch file
@@ -34,7 +34,7 @@ def generate_launch_description():
     # Include world file argument
     world_file = LaunchConfiguration('world_file', default=os.path.join(pkg_aruco_visual_servoing, 'worlds', 'aruco_world.world'))
 
-    # Start Gazebo simulation with empty world
+    # Start Gazebo simulation
     gazebo = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(gz_sim_launch),
         launch_arguments={
@@ -57,7 +57,6 @@ def generate_launch_description():
         executable='create',
         output='screen',
         arguments=[
-            # Topic to read robot description from where the robot_state_publisher is publishing and when to spawn the robot in Gazebo
             "-topic", "/robot_description",
             "-name", "aruco_bot",
             "-allow_renaming", "true",
@@ -85,10 +84,24 @@ def generate_launch_description():
         output='screen'
     )
     
+    # NEW addition: Automatically launch your newly refactored ArUco tracking engine
+    aruco_detector_node = Node(
+        package='aruco_visual_servoing',
+        executable='aruco_detector',  # Calls the console script alias from setup.py
+        name='aruco_detector_node',
+        output='screen',
+        parameters=[{
+            'use_sim_time': True,
+            'aruco_dictionary_id': 'DICT_4X4_50', # Configured for our modern scripts
+            'marker_size': 0.4
+        }]
+    )
+    
     return LaunchDescription([
         robot_state_publisher,
         gazebo,
         rviz,
         spawn, 
-        start_gazebo_ros_bridge_cmd
+        start_gazebo_ros_bridge_cmd,
+        aruco_detector_node
     ])
