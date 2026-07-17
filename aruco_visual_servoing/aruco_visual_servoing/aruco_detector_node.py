@@ -5,8 +5,12 @@ from cv_bridge import CvBridge
 import cv2
 import numpy as np
 
+# TF2 Imports for transforming coordinates to base_link
+import tf2_ros
+from tf2_geometry_msgs import do_transform_pose
+
 from sensor_msgs.msg import CameraInfo, Image
-from geometry_msgs.msg import Pose
+from geometry_msgs.msg import Pose, PoseStamped
 from aruco_interfaces.msg import ArucoMarkers
 from rcl_interfaces.msg import ParameterDescriptor, ParameterType
 
@@ -14,55 +18,28 @@ class ArucoNode(Node):
     def __init__(self):
         super().__init__('aruco_node')
 
-        # --- Parameters ---
-        self.declare_parameter("marker_size", 0.4, 
-                               ParameterDescriptor(type=ParameterType.PARAMETER_DOUBLE))
-        self.declare_parameter("aruco_dictionary_id", "DICT_4X4_50", 
-                               ParameterDescriptor(type=ParameterType.PARAMETER_STRING))
-        self.declare_parameter("image_topic", "/camera/image_raw", 
-                               ParameterDescriptor(type=ParameterType.PARAMETER_STRING))
-        self.declare_parameter("camera_info_topic", "/camera/camera_info", 
-                               ParameterDescriptor(type=ParameterType.PARAMETER_STRING))
+        self.declare_parameter("marker_size", 0.4, ParameterDescriptor(type=ParameterType.PARAMETER_DOUBLE))
+        self.declare_parameter("aruco_dictionary_id", "DICT_4X4_50", ParameterDescriptor(type=ParameterType.PARAMETER_STRING))
+        self.declare_parameter("target_frame", "base_link", ParameterDescriptor(type=ParameterType.PARAMETER_STRING))
+        
+        # Dual camera configuration parameters
+        self.declare_parameter("front_image_topic", "/front_camera/image_raw", ParameterDescriptor(type=ParameterType.PARAMETER_STRING))
+        self.declare_parameter("front_info_topic", "/front_camera/camera_info", ParameterDescriptor(type=ParameterType.PARAMETER_STRING))
+        self.declare_parameter("back_image_topic", "/back_camera/image_raw", ParameterDescriptor(type=ParameterType.PARAMETER_STRING))
+        self.declare_parameter("back_info_topic", "/back_camera/camera_info", ParameterDescriptor(type=ParameterType.PARAMETER_STRING))
 
-        # Fetch parameter values
         self.marker_size = self.get_parameter("marker_size").value
+        self.target_frame = self.get_parameter("target_frame").value
         dictionary_id_name = self.get_parameter("aruco_dictionary_id").value
-        image_topic = self.get_parameter("image_topic").value
-        info_topic = self.get_parameter("camera_info_topic").value
 
-        # --- Setup Modern Aruco Dictionary (OpenCV 4.x) ---
-        self.aruco_dict_map = {
-            "DICT_4X4_50": cv2.aruco.DICT_4X4_50,
-            "DICT_4X4_100": cv2.aruco.DICT_4X4_100,
-            "DICT_4X4_250": cv2.aruco.DICT_4X4_250,
-            "DICT_4X4_1000": cv2.aruco.DICT_4X4_1000,
-            "DICT_5X5_50": cv2.aruco.DICT_5X5_50,
-            "DICT_5X5_100": cv2.aruco.DICT_5X5_100,
-            "DICT_5X5_250": cv2.aruco.DICT_5X5_250,
-            "DICT_5X5_1000": cv2.aruco.DICT_5X5_1000,
-            "DICT_6X6_50": cv2.aruco.DICT_6X6_50,
-            "DICT_6X6_100": cv2.aruco.DICT_6X6_100,
-            "DICT_6X6_250": cv2.aruco.DICT_6X6_250,
-            "DICT_6X6_1000": cv2.aruco.DICT_6X6_1000,
-            "DICT_7X7_50": cv2.aruco.DICT_7X7_50,
-            "DICT_7X7_100": cv2.aruco.DICT_7X7_100,
-            "DICT_7X7_250": cv2.aruco.DICT_7X7_250,
-            "DICT_7X7_1000": cv2.aruco.DICT_7X7_1000,
-            "DICT_ARUCO_ORIGINAL": cv2.aruco.DICT_ARUCO_ORIGINAL
-        }
+        # --- TF2 Buffer & Listener ---
+        self.tf_buffer = tf2_ros.Buffer()
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
 
-        if dictionary_id_name not in self.aruco_dict_map:
-            self.get_logger().error(f"Unknown dictionary: {dictionary_id_name}. Defaulting to DICT_4X4_50")
-            dictionary_id = cv2.aruco.DICT_4X4_50
-        else:
-            dictionary_id = self.aruco_dict_map[dictionary_id_name]
+        # --- Classic OpenCV Dictionary Setup ---
+        self.aruco_dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        self.aruco_parameters = cv2.aruco.DetectorParameters_create() if hasattr(cv2.aruco, 'DetectorParameters_create') else cv2.aruco.DetectorParameters()
 
-        # Modern ROS 2 Jazzy OpenCV Object Objectification
-        self.aruco_dictionary = cv2.aruco.getPredefinedDictionary(dictionary_id)
-        self.aruco_parameters = cv2.aruco.DetectorParameters()
-        self.detector = cv2.aruco.ArucoDetector(self.aruco_dictionary, self.aruco_parameters)
-
-        # Define 3D coordinates of marker corners in its own local frame for solvePnP
         half_size = self.marker_size / 2.0
         self.obj_points = np.array([
             [-half_size,  half_size, 0.0],
@@ -71,75 +48,128 @@ class ArucoNode(Node):
             [-half_size, -half_size, 0.0]
         ], dtype=np.float32)
 
-        # --- Variables ---
-        self.camera_matrix = None
-        self.dist_coeffs = None
+        # Matrices for front & back cameras
+        self.front_camera_matrix = None
+        self.front_dist_coeffs = None
+        self.back_camera_matrix = None
+        self.back_dist_coeffs = None
         self.bridge = CvBridge()
 
-        # --- Subscribers & Publishers ---
-        self.info_sub = self.create_subscription(CameraInfo, info_topic, self.info_callback, 10)
-        self.img_sub = self.create_subscription(Image, image_topic, self.image_callback, qos_profile_sensor_data)
+        # Subscribers for Front Camera
+        self.front_info_sub = self.create_subscription(
+            CameraInfo, self.get_parameter("front_info_topic").value, self.front_info_callback, 10
+        )
+        self.front_img_sub = self.create_subscription(
+            Image, self.get_parameter("front_image_topic").value, 
+            lambda msg: self.image_callback(msg, "front"), qos_profile_sensor_data
+        )
+
+        # Subscribers for Back Camera
+        self.back_info_sub = self.create_subscription(
+            CameraInfo, self.get_parameter("back_info_topic").value, self.back_info_callback, 10
+        )
+        self.back_img_sub = self.create_subscription(
+            Image, self.get_parameter("back_image_topic").value, 
+            lambda msg: self.image_callback(msg, "back"), qos_profile_sensor_data
+        )
+
+        # Merged Output Publisher
         self.marker_pub = self.create_publisher(ArucoMarkers, '/aruco_markers', 10)
-        
-        self.get_logger().info(f"Aruco Detector started. Tracking dictionary: {dictionary_id_name}")
 
-    def info_callback(self, msg):
-        """Cache the camera intrinsic parameters."""
-        if self.camera_matrix is None:
-            self.camera_matrix = np.array(msg.k).reshape((3, 3))
-            self.dist_coeffs = np.array(msg.d)
-            self.get_logger().info("Camera intrinsic parameters successfully locked.")
+    def front_info_callback(self, msg):
+        if self.front_camera_matrix is None:
+            self.front_camera_matrix = np.array(msg.k).reshape((3, 3))
+            self.front_dist_coeffs = np.array(msg.d)
 
-    def image_callback(self, msg):
-        """Process frame and calculate 3D translation vector transforms using solvePnP."""
-        if self.camera_matrix is None:
+    def back_info_callback(self, msg):
+        if self.back_camera_matrix is None:
+            self.back_camera_matrix = np.array(msg.k).reshape((3, 3))
+            self.back_dist_coeffs = np.array(msg.d)
+
+    def image_callback(self, msg, camera_tag):
+        # Establish which parameters to load
+        if camera_tag == "front":
+            camera_matrix = self.front_camera_matrix
+            dist_coeffs = self.front_dist_coeffs
+        else:
+            camera_matrix = self.back_camera_matrix
+            dist_coeffs = self.back_dist_coeffs
+
+        if camera_matrix is None: 
             return
 
         try:
             cv_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-            corners, marker_ids, _ = self.detector.detectMarkers(cv_image)
+            corners, marker_ids, _ = cv2.aruco.detectMarkers(cv_image, self.aruco_dictionary, parameters=self.aruco_parameters)
 
             if marker_ids is not None:
+                # Try to get the TF relative to base_link at the image capture timestamp
+                try:
+                    transform = self.tf_buffer.lookup_transform(
+                        self.target_frame, 
+                        msg.header.frame_id, 
+                        msg.header.stamp, 
+                        rclpy.duration.Duration(seconds=0.1)
+                    )
+                except Exception as tf_ex:
+                    self.get_logger().warn(f"Could not look up transform to {self.target_frame}: {str(tf_ex)}")
+                    return
+
                 markers_msg = ArucoMarkers()
                 markers_msg.header.stamp = msg.header.stamp
-                markers_msg.header.frame_id = msg.header.frame_id
+                markers_msg.header.frame_id = self.target_frame  # Published poses are now in base_link coordinates
+
+                # Temporal dictionary to store and resolve overlap duplicates
+                processed_markers = {}
 
                 for i in range(len(marker_ids)):
-                    # Modern replacement for the removed estimatePoseSingleMarkers method
+                    m_id = int(marker_ids[i][0])
                     success, rvec, tvec = cv2.solvePnP(
-                        self.obj_points, 
-                        corners[i][0], 
-                        self.camera_matrix, 
-                        self.dist_coeffs, 
-                        flags=cv2.SOLVEPNP_ITERATIVE
+                        self.obj_points, corners[i][0], camera_matrix, dist_coeffs, flags=cv2.SOLVEPNP_ITERATIVE
                     )
-
                     if success:
-                        pose = Pose()
-                        # Extract 3D relative positioning metrics
-                        pose.position.x = float(tvec[0][0])
-                        pose.position.y = float(tvec[1][0])
-                        pose.position.z = float(tvec[2][0])
+                        # Construct native Pose relative to the camera frame
+                        cam_pose = Pose()
+                        cam_pose.position.x = float(tvec[0][0])
+                        cam_pose.position.y = float(tvec[1][0])
+                        cam_pose.position.z = float(tvec[2][0])
 
-                        # Compute quaternions out of rotation matrix
                         rot_matrix, _ = cv2.Rodrigues(rvec)
                         q = self.rotation_matrix_to_quaternion(rot_matrix)
-                        
-                        pose.orientation.x = q[0]
-                        pose.orientation.y = q[1]
-                        pose.orientation.z = q[2]
-                        pose.orientation.w = q[3]
+                        cam_pose.orientation.x = q[0]
+                        cam_pose.orientation.y = q[1]
+                        cam_pose.orientation.z = q[2]
+                        cam_pose.orientation.w = q[3]
 
-                        markers_msg.poses.append(pose)
-                        markers_msg.marker_ids.append(int(marker_ids[i][0]))
+                        # Pack into PoseStamped to transform frames
+                        cam_pose_stamped = PoseStamped()
+                        cam_pose_stamped.header = msg.header
+                        cam_pose_stamped.pose = cam_pose
 
-                self.marker_pub.publish(markers_msg)
+                        # Transform pose to the target frame (base_link)
+                        base_pose_stamped = do_transform_pose(cam_pose_stamped, transform)
+                        base_pose = base_pose_stamped.pose
+
+                        # Distance comparison (depth value z) to prioritize closest marker if overlaps occur
+                        dist_score = cam_pose.position.z 
+
+                        if m_id not in processed_markers or dist_score < processed_markers[m_id]['dist']:
+                            processed_markers[m_id] = {
+                                'pose': base_pose,
+                                'dist': dist_score
+                            }
+
+                for m_id, data in processed_markers.items():
+                    markers_msg.poses.append(data['pose'])
+                    markers_msg.marker_ids.append(m_id)
+
+                if len(markers_msg.marker_ids) > 0:
+                    self.marker_pub.publish(markers_msg)
 
         except Exception as e:
-            self.get_logger().error(f"Error tracking markers inside image stream: {str(e)}")
+            self.get_logger().error(f"Detector error ({camera_tag} camera): {str(e)}")
 
     def rotation_matrix_to_quaternion(self, R):
-        """Calculates quaternion (x, y, z, w) from 3x3 rotation matrix R."""
         trace = np.trace(R)
         if trace > 0:
             s = 0.5 / np.sqrt(trace + 1.0)

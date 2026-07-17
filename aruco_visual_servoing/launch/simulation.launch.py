@@ -4,7 +4,7 @@ from launch_ros.actions import Node
 from launch import LaunchDescription
 from launch.actions import IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch.substitutions import LaunchConfiguration
 import xacro
 
 def generate_launch_description():
@@ -34,11 +34,11 @@ def generate_launch_description():
     # Include world file argument
     world_file = LaunchConfiguration('world_file', default=os.path.join(pkg_aruco_visual_servoing, 'worlds', 'aruco_world.world'))
 
-    # Start Gazebo simulation
+    # Start Gazebo simulation with cleanly tokenized arguments
     gazebo = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(gz_sim_launch),
         launch_arguments={
-            "gz_args" : PythonExpression(["'", world_file, " -r'"])
+            "gz_args" : [world_file, " -r", " -v 4"]
         }.items()
     )
 
@@ -84,15 +84,15 @@ def generate_launch_description():
         output='screen'
     )
     
-    # NEW addition: Automatically launch your newly refactored ArUco tracking engine
+    # Automatically launch camera detection engine node alongside simulation environment
     aruco_detector_node = Node(
         package='aruco_visual_servoing',
-        executable='aruco_detector',  # Calls the console script alias from setup.py
+        executable='aruco_detector', 
         name='aruco_detector_node',
         output='screen',
         parameters=[{
             'use_sim_time': True,
-            'aruco_dictionary_id': 'DICT_4X4_50', # Configured for our modern scripts
+            'aruco_dictionary_id': 'DICT_4X4_50',
             'marker_size': 0.4
         }]
     )
